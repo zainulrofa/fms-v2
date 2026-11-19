@@ -1,0 +1,185 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum HouseholdRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum MembershipStatus {
+  ACTIVE
+  PENDING
+  REMOVED
+}
+
+enum InventoryTransactionType {
+  IN
+  OUT
+  ADJUSTMENT
+}
+
+enum CashflowType {
+  INCOME
+  EXPENSE
+}
+
+model User {
+  id           String @id @default(uuid()) @db.Uuid
+  name         String
+  email        String @unique
+  passwordHash String
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  createdHouseholds Household[]       @relation("HouseholdCreator")
+  memberships       HouseholdMember[]
+
+  inventoryTransactions InventoryTransaction[] @relation("InventoryTransactionCreator")
+  cashflows             Cashflow[]             @relation("CashflowCreator")
+}
+
+model Household {
+  id          String @id @default(uuid()) @db.Uuid
+  name        String
+  createdById String @db.Uuid
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  createdBy User              @relation("HouseholdCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  members   HouseholdMember[]
+
+  inventoryCategories   InventoryCategory[]
+  inventoryItems        InventoryItem[]
+  inventoryTransactions InventoryTransaction[]
+
+  cashflowCategories CashflowCategory[]
+  cashflows          Cashflow[]
+}
+
+model HouseholdMember {
+  id          String @id @default(uuid()) @db.Uuid
+  householdId String @db.Uuid
+  userId      String @db.Uuid
+
+  role     HouseholdRole    @default(MEMBER)
+  status   MembershipStatus @default(ACTIVE)
+  joinedAt DateTime         @default(now()) @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([householdId, userId])
+  @@index([userId, status])
+  @@index([householdId, status])
+}
+
+model InventoryCategory {
+  id          String @id @default(uuid()) @db.Uuid
+  householdId String @db.Uuid
+  name        String
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  household Household       @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  items     InventoryItem[]
+
+  @@unique([householdId, name])
+  @@index([householdId])
+}
+
+model InventoryItem {
+  id          String  @id @default(uuid()) @db.Uuid
+  householdId String  @db.Uuid
+  categoryId  String? @db.Uuid
+
+  name     String
+  quantity Decimal @default(0) @db.Decimal(12, 3)
+  unit     String
+  minStock Decimal @default(0) @db.Decimal(12, 3)
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  household    Household              @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  category     InventoryCategory?     @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  transactions InventoryTransaction[]
+
+  @@index([householdId])
+  @@index([categoryId])
+}
+
+model InventoryTransaction {
+  id              String @id @default(uuid()) @db.Uuid
+  householdId     String @db.Uuid
+  inventoryItemId String @db.Uuid
+  createdById     String @db.Uuid
+
+  type           InventoryTransactionType
+  quantity       Decimal                  @db.Decimal(12, 3)
+  quantityBefore Decimal                  @db.Decimal(12, 3)
+  quantityAfter  Decimal                  @db.Decimal(12, 3)
+
+  note String?
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  household Household     @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  item      InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  createdBy User          @relation("InventoryTransactionCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([householdId, createdAt])
+  @@index([inventoryItemId, createdAt])
+  @@index([createdById])
+}
+
+model CashflowCategory {
+  id          String       @id @default(uuid()) @db.Uuid
+  householdId String       @db.Uuid
+  name        String
+  type        CashflowType
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  household Household  @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  cashflows Cashflow[]
+
+  @@unique([householdId, name, type])
+  @@index([householdId])
+}
+
+model Cashflow {
+  id          String @id @default(uuid()) @db.Uuid
+  householdId String @db.Uuid
+  categoryId  String @db.Uuid
+  createdById String @db.Uuid
+
+  type            CashflowType
+  amount          Decimal      @db.Decimal(15, 2)
+  description     String?
+  transactionDate DateTime     @db.Date
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  household Household        @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  category  CashflowCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  createdBy User             @relation("CashflowCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([householdId, transactionDate])
+  @@index([categoryId])
+  @@index([createdById])
+}

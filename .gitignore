@@ -1,0 +1,21 @@
+﻿node_modules/
+**/node_modules/
+
+.env
+.env.*
+!.env.example
+
+dist/
+.next/
+coverage/
+
+*.log
+.DS_Store
+Thumbs.db
+
+# TypeScript build cache
+**/*.tsbuildinfo
+
+# Local AI tool configuration
+**/.claude/
+**/.windsurf/

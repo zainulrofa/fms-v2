@@ -1,0 +1,21 @@
+﻿services:
+  postgres:
+    image: postgres:18
+    container_name: fms-v2-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fms_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: fms_db
+    ports:
+      - "5433:5432"
+    volumes:
+      - fms_v2_postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fms_user -d fms_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  fms_v2_postgres_data:
