@@ -16,6 +16,7 @@ enum HouseholdRole {
 enum MembershipStatus {
   ACTIVE
   PENDING
+  REJECTED
   REMOVED
 }
 
@@ -41,15 +42,47 @@ model User {
 
   createdHouseholds Household[]       @relation("HouseholdCreator")
   memberships       HouseholdMember[]
+  sessions          UserSession[]
 
   inventoryTransactions InventoryTransaction[] @relation("InventoryTransactionCreator")
   cashflows             Cashflow[]             @relation("CashflowCreator")
 }
 
+model UserSession {
+  id               String    @id @default(uuid()) @db.Uuid
+  userId           String    @db.Uuid
+  refreshTokenHash String    @unique
+  expiresAt        DateTime  @db.Timestamptz(3)
+  revokedAt        DateTime? @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime  @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  refreshTokens RefreshToken[]
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  sessionId String    @db.Uuid
+  tokenHash String    @unique
+  usedAt    DateTime? @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+
+  session UserSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+  @@index([sessionId, usedAt])
+}
+
 model Household {
-  id          String @id @default(uuid()) @db.Uuid
+  id          String  @id @default(uuid()) @db.Uuid
   name        String
-  createdById String @db.Uuid
+  description String?
+  createdById String  @db.Uuid
 
   createdAt DateTime @default(now()) @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @db.Timestamptz(3)
@@ -71,14 +104,14 @@ model HouseholdMember {
   userId      String @db.Uuid
 
   role     HouseholdRole    @default(MEMBER)
-  status   MembershipStatus @default(ACTIVE)
-  joinedAt DateTime         @default(now()) @db.Timestamptz(3)
+  status   MembershipStatus @default(PENDING)
+  joinedAt DateTime?        @db.Timestamptz(3)
 
   createdAt DateTime @default(now()) @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @db.Timestamptz(3)
 
   household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Restrict)
 
   @@unique([householdId, userId])
   @@index([userId, status])
