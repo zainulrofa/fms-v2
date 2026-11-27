@@ -13,8 +13,8 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="id" className="min-h-full antialiased">
-      <body className="min-h-screen font-sans">{children}</body>
+    <html lang="id" className="min-h-full antialiased" data-scroll-behavior="smooth">
+      <body className="min-h-dvh font-sans">{children}</body>
     </html>
   );
 }

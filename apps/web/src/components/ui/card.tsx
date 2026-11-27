@@ -12,11 +12,21 @@ export function Card({ className = "", ...props }: CardProps) {
 }
 
 export function CardHeader({ className = "", ...props }: CardProps) {
-  return <div className={`flex flex-col gap-1.5 p-6 ${className}`} {...props} />;
+  return <div className={`flex flex-col gap-1.5 p-[var(--space-card)] ${className}`} {...props} />;
 }
 
-export function CardTitle({ className = "", ...props }: HTMLAttributes<HTMLHeadingElement>) {
-  return <h2 className={`text-lg font-semibold leading-none tracking-tight ${className}`} {...props} />;
+type CardTitleProps = HTMLAttributes<HTMLHeadingElement> & {
+  size?: "default" | "large";
+};
+
+export function CardTitle({
+  className = "",
+  size = "default",
+  ...props
+}: CardTitleProps) {
+  const sizeClass = size === "large" ? "text-2xl" : "text-lg";
+
+  return <h2 className={`${sizeClass} font-semibold leading-none tracking-tight ${className}`} {...props} />;
 }
 
 export function CardDescription({ className = "", ...props }: HTMLAttributes<HTMLParagraphElement>) {
@@ -24,9 +34,9 @@ export function CardDescription({ className = "", ...props }: HTMLAttributes<HTM
 }
 
 export function CardContent({ className = "", ...props }: CardProps) {
-  return <div className={`px-6 pb-6 ${className}`} {...props} />;
+  return <div className={`px-[var(--space-card)] pb-[var(--space-card)] ${className}`} {...props} />;
 }
 
 export function CardFooter({ className = "", ...props }: CardProps) {
-  return <div className={`flex items-center px-6 pb-6 ${className}`} {...props} />;
+  return <div className={`flex items-center px-[var(--space-card)] pb-[var(--space-card)] ${className}`} {...props} />;
 }
