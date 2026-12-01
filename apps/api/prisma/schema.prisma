@@ -60,6 +60,7 @@ model UserSession {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   refreshTokens RefreshToken[]
+  refreshRotations RefreshTokenRotation[]
 
   @@index([userId, revokedAt])
   @@index([expiresAt])
@@ -74,8 +75,29 @@ model RefreshToken {
 
   session UserSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 
+  rotation RefreshTokenRotation?
+
   @@index([sessionId])
   @@index([sessionId, usedAt])
+}
+
+model RefreshTokenRotation {
+  id             String   @id @default(uuid()) @db.Uuid
+  refreshTokenId String   @unique @db.Uuid
+  sessionId      String   @db.Uuid
+  nextTokenHash  String
+  ciphertext     Bytes
+  iv             Bytes
+  authTag        Bytes
+  keyVersion     String
+  expiresAt      DateTime @db.Timestamptz(3)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  refreshToken RefreshToken @relation(fields: [refreshTokenId], references: [id], onDelete: Cascade)
+  session      UserSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+  @@index([expiresAt])
 }
 
 model Household {

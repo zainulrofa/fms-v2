@@ -11,6 +11,20 @@ import { Prisma } from "../generated/prisma/client.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import * as argon2 from "argon2";
 import { RegisterDto } from "./dto/register.dto.js";
+import {
+  RefreshRecoveryConfigurationError,
+  decryptRefreshToken,
+  encryptRefreshToken,
+  hashesEqual,
+  hashRefreshToken,
+  recoveryAad,
+  recoveryWindowMs,
+} from "./refresh-recovery.js";
+
+type RefreshOutcome =
+  | { kind: "success"; accessToken: string; refreshToken: string }
+  | { kind: "reuse" }
+  | { kind: "invalid" };
 
 @Injectable()
 export class AuthService {
@@ -135,7 +149,7 @@ export class AuthService {
   }
 
   async refresh(dto: RefreshTokenDto) {
-    const tokenHash = createHash("sha256").update(dto.refreshToken).digest("hex");
+    const tokenHash = hashRefreshToken(dto.refreshToken);
     const refreshTokenRecord = await this.prisma.refreshToken.findUnique({
       where: { tokenHash },
       select: {
@@ -160,15 +174,17 @@ export class AuthService {
     const { session } = refreshTokenRecord;
 
     if (refreshTokenRecord.usedAt !== null) {
-      const revokedAt = new Date();
-      await this.prisma.$transaction(async (tx) => {
-        await tx.userSession.updateMany({
-          where: { id: session.id, revokedAt: null },
-          data: { revokedAt },
-        });
-      });
+      const outcome = await this.prisma.$transaction(
+        (tx) =>
+          this.recoverRotation(tx, refreshTokenRecord.id, session.id),
+        {
+          maxWait: 5_000,
+          timeout: 10_000,
+          isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        },
+      );
 
-      throw new UnauthorizedException("Refresh token tidak valid");
+      return this.toRefreshResult(outcome);
     }
 
     if (
@@ -180,80 +196,208 @@ export class AuthService {
     }
 
     const nextRefreshToken = randomBytes(32).toString("base64url");
-    const nextTokenHash = createHash("sha256")
-      .update(nextRefreshToken)
-      .digest("hex");
+    const nextTokenHash = hashRefreshToken(nextRefreshToken);
+    const encryptedResult = encryptRefreshToken(
+      nextRefreshToken,
+      recoveryAad(session.id, refreshTokenRecord.id),
+    );
 
-    const rotation = await this.prisma.$transaction(async (tx) => {
-      const rotatedAt = new Date();
-      const markedToken = await tx.refreshToken.updateMany({
-        where: { id: refreshTokenRecord.id, usedAt: null },
-        data: { usedAt: rotatedAt },
-      });
-
-      if (markedToken.count !== 1) {
-        await tx.userSession.updateMany({
-          where: { id: session.id, revokedAt: null },
-          data: { revokedAt: rotatedAt },
+    const outcome = await this.prisma.$transaction(
+      async (tx) => {
+        const rotatedAt = new Date();
+        const markedToken = await tx.refreshToken.updateMany({
+          where: { id: refreshTokenRecord.id, usedAt: null },
+          data: { usedAt: rotatedAt },
         });
 
-        return { reuseDetected: true as const };
-      }
+        if (markedToken.count !== 1) {
+          return this.recoverRotation(
+            tx,
+            refreshTokenRecord.id,
+            session.id,
+          );
+        }
 
-      const updatedSession = await tx.userSession.updateMany({
-        where: {
-          id: session.id,
-          userId: session.userId,
-          refreshTokenHash: tokenHash,
-          revokedAt: null,
-          expiresAt: { gt: rotatedAt },
-        },
-        data: {
-          refreshTokenHash: nextTokenHash,
-          expiresAt: new Date(rotatedAt.getTime() + 7 * 24 * 60 * 60 * 1000),
-        },
-      });
+        const updatedSession = await tx.userSession.updateMany({
+          where: {
+            id: session.id,
+            userId: session.userId,
+            refreshTokenHash: tokenHash,
+            revokedAt: null,
+            expiresAt: { gt: rotatedAt },
+          },
+          data: {
+            refreshTokenHash: nextTokenHash,
+            expiresAt: new Date(
+              rotatedAt.getTime() + 7 * 24 * 60 * 60 * 1000,
+            ),
+          },
+        });
 
-      if (updatedSession.count !== 1) {
-        throw new UnauthorizedException("Refresh token tidak valid");
-      }
+        if (updatedSession.count !== 1) {
+          throw new UnauthorizedException("Refresh token tidak valid");
+        }
 
-      const user = await tx.user.findUnique({
-        where: { id: session.userId },
-        select: { id: true, email: true },
-      });
+        const user = await tx.user.findUnique({
+          where: { id: session.userId },
+          select: { id: true, email: true },
+        });
 
-      if (!user) {
-        throw new UnauthorizedException("Refresh token tidak valid");
-      }
+        if (!user) {
+          throw new UnauthorizedException("Refresh token tidak valid");
+        }
 
-      await tx.refreshToken.create({
-        data: {
-          sessionId: session.id,
-          tokenHash: nextTokenHash,
-          usedAt: null,
-        },
-        select: { id: true },
-      });
+        await tx.refreshToken.create({
+          data: {
+            sessionId: session.id,
+            tokenHash: nextTokenHash,
+            usedAt: null,
+          },
+          select: { id: true },
+        });
 
-      const accessToken = await this.jwtService.signAsync({
-        sub: user.id,
-        email: user.email,
-        sid: session.id,
-      });
+        await tx.refreshTokenRotation.create({
+          data: {
+            refreshTokenId: refreshTokenRecord.id,
+            sessionId: session.id,
+            nextTokenHash,
+            ciphertext: encryptedResult.ciphertext,
+            iv: encryptedResult.iv,
+            authTag: encryptedResult.authTag,
+            keyVersion: encryptedResult.keyVersion,
+            expiresAt: new Date(
+              rotatedAt.getTime() + recoveryWindowMs(),
+            ),
+          },
+          select: { id: true },
+        });
 
-      return { reuseDetected: false as const, accessToken };
+        const accessToken = await this.jwtService.signAsync({
+          sub: user.id,
+          email: user.email,
+          sid: session.id,
+        });
+
+        return {
+          kind: "success" as const,
+          accessToken,
+          refreshToken: nextRefreshToken,
+        };
+      },
+      {
+        maxWait: 5_000,
+        timeout: 10_000,
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      },
+    );
+
+    return this.toRefreshResult(outcome);
+  }
+
+  private async recoverRotation(
+    tx: Prisma.TransactionClient,
+    refreshTokenId: string,
+    sessionId: string,
+  ): Promise<RefreshOutcome> {
+    const rotation = await tx.refreshTokenRotation.findUnique({
+      where: { refreshTokenId },
     });
 
-    if (rotation.reuseDetected) {
+    if (!rotation) {
+      await this.revokeSession(tx, sessionId);
+      return { kind: "reuse" };
+    }
+
+    if (rotation.sessionId !== sessionId) {
+      await this.revokeSession(tx, sessionId);
+      return { kind: "reuse" };
+    }
+
+    const session = await tx.userSession.findUnique({
+      where: { id: sessionId },
+      select: {
+        id: true,
+        userId: true,
+        refreshTokenHash: true,
+        revokedAt: true,
+        expiresAt: true,
+      },
+    });
+
+    if (
+      !session ||
+      session.revokedAt !== null ||
+      session.expiresAt.getTime() <= Date.now()
+    ) {
+      return { kind: "invalid" };
+    }
+
+    if (
+      rotation.expiresAt.getTime() <= Date.now() ||
+      !hashesEqual(rotation.nextTokenHash, session.refreshTokenHash)
+    ) {
+      await this.revokeSession(tx, sessionId);
+      return { kind: "reuse" };
+    }
+
+    let refreshToken: string;
+    try {
+      refreshToken = decryptRefreshToken(
+        rotation,
+        recoveryAad(sessionId, refreshTokenId),
+      );
+    } catch (error) {
+      if (error instanceof RefreshRecoveryConfigurationError) {
+        throw error;
+      }
+
+      await this.revokeSession(tx, sessionId);
+      return { kind: "reuse" };
+    }
+
+    if (!hashesEqual(hashRefreshToken(refreshToken), rotation.nextTokenHash)) {
+      await this.revokeSession(tx, sessionId);
+      return { kind: "reuse" };
+    }
+
+    const user = await tx.user.findUnique({
+      where: { id: session.userId },
+      select: { id: true, email: true },
+    });
+
+    if (!user) {
+      return { kind: "invalid" };
+    }
+
+    const accessToken = await this.jwtService.signAsync({
+      sub: user.id,
+      email: user.email,
+      sid: session.id,
+    });
+
+    return { kind: "success", accessToken, refreshToken };
+  }
+
+  private async revokeSession(
+    tx: Prisma.TransactionClient,
+    sessionId: string,
+  ): Promise<void> {
+    await tx.userSession.updateMany({
+      where: { id: sessionId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+  }
+
+  private toRefreshResult(outcome: RefreshOutcome) {
+    if (outcome.kind !== "success") {
       throw new UnauthorizedException("Refresh token tidak valid");
     }
 
     return {
-      accessToken: rotation.accessToken,
-      tokenType: "Bearer",
-      expiresIn: 900,
-      refreshToken: nextRefreshToken,
+      accessToken: outcome.accessToken,
+      tokenType: "Bearer" as const,
+      expiresIn: 900 as const,
+      refreshToken: outcome.refreshToken,
     };
   }
 

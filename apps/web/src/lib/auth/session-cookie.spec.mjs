@@ -59,3 +59,41 @@ test("getIronSession save accepts below-boundary cookie and rejects over-boundar
   await assert.rejects(over.save(), /Cookie length is too big/);
   assert.equal(over.headers.has("set-cookie"), false);
 });
+
+test("restores the sealed session from its cookie on a fresh request", async () => {
+  const firstRequest = new Request("https://fms.example/login");
+  const firstHeaders = new Headers();
+  const firstSession = await getIronSession(webCookies(firstRequest, firstHeaders), {
+    password,
+    cookieName,
+    ttl: 604800,
+    cookieOptions,
+  });
+
+  firstSession.accessToken = "synthetic-access-token";
+  firstSession.refreshToken = "synthetic-refresh-token";
+  firstSession.user = { id: "synthetic-user", name: "Synthetic User", email: "user@example.test" };
+  await firstSession.save();
+
+  const setCookie = firstHeaders.get("set-cookie");
+  assert.ok(setCookie);
+  assert.match(setCookie, /HttpOnly/i);
+  assert.match(setCookie, /Secure/i);
+  const cookiePair = setCookie.split(";", 1)[0];
+
+  const secondRequest = new Request("https://fms.example/households", {
+    headers: { cookie: cookiePair },
+  });
+  const restoredSession = await getIronSession(
+    webCookies(secondRequest, new Headers()),
+    { password, cookieName, ttl: 604800, cookieOptions },
+  );
+
+  assert.equal(restoredSession.accessToken, "synthetic-access-token");
+  assert.equal(restoredSession.refreshToken, "synthetic-refresh-token");
+  assert.deepEqual(restoredSession.user, {
+    id: "synthetic-user",
+    name: "Synthetic User",
+    email: "user@example.test",
+  });
+});

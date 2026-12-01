@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { backendUrl } from "@/lib/auth/backend";
+import { refreshAuthSession } from "@/lib/auth/refresh-session";
 import { getAuthSession, SessionConfigurationError } from "@/lib/auth/session";
 import { hasSensitiveProxyQuery, isAllowedProxyRequest } from "@/lib/api/proxy-policy";
 import { verifyCsrfProtection } from "@/lib/security/csrf";
@@ -51,26 +52,64 @@ async function proxy(request: NextRequest, context: RouteContext) {
   }
   target.search = request.nextUrl.search;
 
-  const headers = new Headers({
-    Accept: request.headers.get("accept") ?? "application/json",
-    Authorization: `Bearer ${session.accessToken}`,
-  });
-  const contentType = request.headers.get("content-type");
-  if (contentType) headers.set("Content-Type", contentType);
-
-  let upstream: Response;
+  let body: ArrayBuffer | undefined;
   try {
-    const body = method === "GET" ? undefined : await request.arrayBuffer();
-    upstream = await fetch(target, {
+    if (method !== "GET") {
+      const buffered = await request.arrayBuffer();
+      if (buffered.byteLength > 0) body = buffered;
+    }
+  } catch {
+    return Response.json({ error: "Layanan backend tidak tersedia." }, { status: 503 });
+  }
+
+  const headersFor = (accessToken: string) => {
+    const headers = new Headers({
+      Accept: request.headers.get("accept") ?? "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    });
+    const contentType = request.headers.get("content-type");
+    if (contentType) headers.set("Content-Type", contentType);
+    return headers;
+  };
+
+  // A fresh Headers and timeout signal are created per attempt so the buffered
+  // body can be replayed safely without reusing consumed request state.
+  const attempt = (accessToken: string) =>
+    fetch(target, {
       method,
-      headers,
-      body: body?.byteLength ? body : undefined,
+      headers: headersFor(accessToken),
+      body,
       cache: "no-store",
       redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
+
+  const backendUnavailable = () =>
+    Response.json({ error: "Layanan backend tidak tersedia." }, { status: 503 });
+
+  let upstream: Response;
+  try {
+    upstream = await attempt(session.accessToken);
   } catch {
-    return Response.json({ error: "Layanan backend tidak tersedia." }, { status: 503 });
+    return backendUnavailable();
+  }
+
+  if (upstream.status === 401) {
+    await upstream.body?.cancel().catch(() => {});
+
+    const refreshed = await refreshAuthSession(session);
+    if (!refreshed.ok) {
+      return Response.json(
+        { error: refreshed.message },
+        { status: refreshed.status },
+      );
+    }
+
+    try {
+      upstream = await attempt(session.accessToken);
+    } catch {
+      return backendUnavailable();
+    }
   }
 
   if (!upstream.ok) {

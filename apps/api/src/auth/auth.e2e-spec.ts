@@ -47,6 +47,22 @@ describe('POST /auth/login and GET /auth/profile', () => {
     string,
     { id: string; sessionId: string; tokenHash: string; usedAt: Date | null }
   >;
+  let rotationRows: Map<
+    string,
+    {
+      id: string;
+      refreshTokenId: string;
+      sessionId: string;
+      nextTokenHash: string;
+      ciphertext: Uint8Array;
+      iv: Uint8Array;
+      authTag: Uint8Array;
+      keyVersion: string;
+      expiresAt: Date;
+    }
+  >;
+  let createRotation: ReturnType<typeof vi.fn>;
+  let findRotation: ReturnType<typeof vi.fn>;
 
   const loginBody = {
     email: 'ADA@example.com',
@@ -62,6 +78,11 @@ describe('POST /auth/login and GET /auth/profile', () => {
 
   beforeEach(async () => {
     process.env.JWT_SECRET = testJwtSecret;
+    process.env.REFRESH_RECOVERY_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString(
+      "base64",
+    );
+    process.env.REFRESH_RECOVERY_ENCRYPTION_KEY_VERSION = "test";
+    process.env.REFRESH_RECOVERY_WINDOW_SECONDS = "60";
     findUnique = vi.fn().mockResolvedValue(user);
     create = vi.fn();
     storedSession = {
@@ -72,6 +93,18 @@ describe('POST /auth/login and GET /auth/profile', () => {
       expiresAt: new Date('2099-01-01T00:00:00.000Z'),
     };
     refreshTokenRows = new Map();
+    rotationRows = new Map();
+    findRotation = vi.fn(
+      ({ where }) => rotationRows.get(where.refreshTokenId) ?? null,
+    );
+    createRotation = vi.fn(({ data }) => {
+      const rotation = {
+        id: `rotation-${rotationRows.size + 1}`,
+        ...data,
+      };
+      rotationRows.set(data.refreshTokenId, rotation);
+      return { id: rotation.id };
+    });
     let nextRefreshTokenId = 0;
     createSession = vi.fn(({ data }) => {
       storedSession = {
@@ -135,10 +168,18 @@ describe('POST /auth/login and GET /auth/profile', () => {
       return { count: 1 };
     });
     const transactionClient = {
-      userSession: { create: createSession, updateMany: updateSession },
+      userSession: {
+        create: createSession,
+        updateMany: updateSession,
+        findUnique: findSession,
+      },
       refreshToken: {
         create: createRefreshToken,
         updateMany: updateRefreshToken,
+      },
+      refreshTokenRotation: {
+        create: createRotation,
+        findUnique: findRotation,
       },
       user: { findUnique },
     };
@@ -408,20 +449,38 @@ describe('POST /auth/login and GET /auth/profile', () => {
     expect(createRefreshToken).toHaveBeenCalledOnce();
   });
 
-  it('mendeteksi penggunaan ulang, mencabut session, lalu menolak access token lama', async () => {
+  it('mengembalikan hasil rotasi yang sama untuk retry dalam window, lalu mencabut session pada reuse operasi lain', async () => {
     const loginResponse = await request(app!.getHttpServer() as App)
       .post('/auth/login')
       .send(loginBody)
       .expect(201);
     const originalRefreshToken = loginResponse.body.refreshToken;
 
-    await request(app!.getHttpServer() as App)
+    const firstRefresh = await request(app!.getHttpServer() as App)
       .post('/auth/refresh')
       .send({ refreshToken: originalRefreshToken })
       .expect(201);
+    const firstNewToken = firstRefresh.body.refreshToken;
+    const originalTokenId = refreshTokenRows.get(
+      createHash('sha256').update(originalRefreshToken).digest('hex'),
+    )!.id;
+    expect(rotationRows.get(originalTokenId)).toBeDefined();
     expect(refreshTokenRows.get(
       createHash('sha256').update(originalRefreshToken).digest('hex'),
     )?.usedAt).toBeInstanceOf(Date);
+
+    const retry = await request(app!.getHttpServer() as App)
+      .post('/auth/refresh')
+      .send({ refreshToken: originalRefreshToken })
+      .expect(201);
+    expect(retry.body.refreshToken).toBe(firstNewToken);
+    expect(storedSession?.revokedAt).toBeNull();
+    expect(rotationRows.size).toBe(1);
+
+    await request(app!.getHttpServer() as App)
+      .post('/auth/refresh')
+      .send({ refreshToken: firstNewToken })
+      .expect(201);
 
     await request(app!.getHttpServer() as App)
       .post('/auth/refresh')
@@ -432,11 +491,37 @@ describe('POST /auth/login and GET /auth/profile', () => {
     expect(transactionCommitted).toBe(true);
     await request(app!.getHttpServer() as App)
       .get('/auth/profile')
-      .set('Authorization', `Bearer ${loginResponse.body.accessToken}`)
+      .set('Authorization', `Bearer ${firstRefresh.body.accessToken}`)
       .expect(401);
   });
 
-  it('menerima maksimal satu dari dua refresh bersamaan dan mencabut session karena reuse', async () => {
+  it('mencabut session ketika retry terjadi setelah recovery window kedaluwarsa', async () => {
+    const loginResponse = await request(app!.getHttpServer() as App)
+      .post('/auth/login')
+      .send(loginBody)
+      .expect(201);
+    const originalRefreshToken = loginResponse.body.refreshToken;
+
+    await request(app!.getHttpServer() as App)
+      .post('/auth/refresh')
+      .send({ refreshToken: originalRefreshToken })
+      .expect(201);
+
+    const originalTokenId = refreshTokenRows.get(
+      createHash('sha256').update(originalRefreshToken).digest('hex'),
+    )!.id;
+    rotationRows.get(originalTokenId)!.expiresAt = new Date(Date.now() - 1);
+
+    await request(app!.getHttpServer() as App)
+      .post('/auth/refresh')
+      .send({ refreshToken: originalRefreshToken })
+      .expect(401);
+
+    expect(storedSession?.revokedAt).toBeInstanceOf(Date);
+    expect(transactionCommitted).toBe(true);
+  });
+
+  it('mengembalikan hasil yang sama untuk dua refresh bersamaan tanpa mencabut session', async () => {
     const loginResponse = await request(app!.getHttpServer() as App)
       .post('/auth/login')
       .send(loginBody)
@@ -461,6 +546,37 @@ describe('POST /auth/login and GET /auth/profile', () => {
       return snapshot;
     });
 
+    let claimed = false;
+    updateRefreshToken.mockImplementation(({ where, data }) => {
+      const record = [...refreshTokenRows.values()].find(
+        (row) => row.id === where.id,
+      );
+      if (!record || claimed || (where.usedAt === null && record.usedAt !== null)) {
+        return { count: 0 };
+      }
+      claimed = true;
+      record.usedAt = data.usedAt;
+      return { count: 1 };
+    });
+
+    let releaseRotation!: () => void;
+    const rotationCreated = new Promise<void>((resolve) => {
+      releaseRotation = resolve;
+    });
+    createRotation.mockImplementation(({ data }) => {
+      const rotation = {
+        id: `rotation-${rotationRows.size + 1}`,
+        ...data,
+      };
+      rotationRows.set(data.refreshTokenId, rotation);
+      releaseRotation();
+      return { id: rotation.id };
+    });
+    findRotation.mockImplementation(async ({ where }) => {
+      await rotationCreated;
+      return rotationRows.get(where.refreshTokenId) ?? null;
+    });
+
     const responses = await Promise.all([
       request(app!.getHttpServer() as App)
         .post('/auth/refresh')
@@ -470,19 +586,18 @@ describe('POST /auth/login and GET /auth/profile', () => {
         .send({ refreshToken }),
     ]);
 
-    expect(responses.map(({ status }) => status).sort((a, b) => a - b)).toEqual([
-      201,
-      401,
-    ]);
+    expect(responses.map(({ status }) => status)).toEqual([201, 201]);
+    expect(new Set(responses.map(({ body }) => body.refreshToken)).size).toBe(1);
+    expect(storedSession?.revokedAt).toBeNull();
     expect(createRefreshToken).toHaveBeenCalledTimes(2);
-    expect(storedSession?.revokedAt).toBeInstanceOf(Date);
+    expect(createRotation).toHaveBeenCalledOnce();
+    expect(rotationRows.size).toBe(1);
     expect(transaction).toHaveBeenCalledTimes(3);
 
-    const successfulResponse = responses.find(({ status }) => status === 201)!;
     await request(app!.getHttpServer() as App)
       .get('/auth/profile')
-      .set('Authorization', `Bearer ${successfulResponse.body.accessToken}`)
-      .expect(401);
+      .set('Authorization', `Bearer ${responses[0].body.accessToken}`)
+      .expect(200);
   });
 
   it('returns profile from a real bearer token obtained through login', async () => {
